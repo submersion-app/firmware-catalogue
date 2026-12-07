@@ -8,7 +8,8 @@ latest version the page shows for each model with the catalogue:
 
 - a version the catalogue does not know becomes a proposal (a new release
   at the top of that model's list, for a PR a person checks and merges);
-- a page that cannot be fetched, a parser that raises, or a parser that
+- a page that cannot be fetched (after retrying a timeout, a dropped
+  connection or a busy server), a parser that raises, or a parser that
   finds no version for a model it covers becomes a failure (an issue). A
   failure never guesses: nothing is proposed for that watcher.
 
@@ -16,9 +17,12 @@ Nothing here writes to the repository; `fwcat.publish` acts on the plan.
 """
 
 import argparse
+import http.client
 import json
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import date
@@ -31,11 +35,20 @@ from .validate import normalise_version
 USER_AGENT = "firmware-catalogue-watcher/1.0 (+https://github.com/submersion-app/firmware-catalogue)"
 MAX_BYTES = 5_000_000
 TIMEOUT_SECONDS = 30
+RETRY_DELAYS_SECONDS = (5, 15)
+"""Waits before the second and third tries of a fetch that failed for a
+reason that usually passes. A watcher stops at its first failed page, so
+even every maker hanging at once (3 tries of TIMEOUT_SECONDS plus these
+waits, per maker) stays well inside the watch job's 20 minutes."""
 _VERSION = re.compile(r"^\S(.{0,58}\S)?$")
 
 
 class ParseError(Exception):
     """The page no longer looks the way the parser expects."""
+
+
+class FetchError(Exception):
+    """A page could not be fetched, even after retrying."""
 
 
 @dataclass(frozen=True)
@@ -71,9 +84,38 @@ class Plan:
     healthy: list[str] = field(default_factory=list)
 
 
-def fetch(url: str) -> str:
+def fetch(url: str, opener: Callable = urllib.request.urlopen,
+          sleep: Callable[[float], None] = time.sleep) -> str:
+    """The page's text, retrying a failure that usually passes on its own.
+
+    A timeout, a dropped connection or a busy server (HTTP 5xx or 429) is
+    retried after each wait in RETRY_DELAYS_SECONDS; a lasting error (any
+    other HTTP status, a malformed URL, an oversized page) is raised at once.
+    """
+    for attempt, delay in enumerate((*RETRY_DELAYS_SECONDS, None), start=1):
+        try:
+            return _fetch_once(url, opener)
+        except Exception as error:  # noqa: BLE001  sorted by _transient below
+            if not _transient(error):
+                raise
+            if delay is None:
+                raise FetchError(f"{error} (tried {attempt} times)") from error
+            sleep(delay)
+    raise AssertionError("unreachable: the last attempt returns or raises")
+
+
+def _transient(error: Exception) -> bool:
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code == 429 or error.code >= 500
+    if isinstance(error, urllib.error.URLError):
+        # A socket problem (timeout, refused, name lookup); not a bad URL.
+        return isinstance(error.reason, OSError)
+    return isinstance(error, (TimeoutError, ConnectionError, http.client.HTTPException))
+
+
+def _fetch_once(url: str, opener: Callable) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+    with opener(request, timeout=TIMEOUT_SECONDS) as response:
         body = response.read(MAX_BYTES + 1)
         if len(body) > MAX_BYTES:
             raise ParseError(f"{url} is larger than {MAX_BYTES} bytes")

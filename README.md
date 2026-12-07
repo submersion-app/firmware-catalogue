@@ -114,9 +114,12 @@ stable format there is a small parser in `fwcat/parsers/`, tested against a
 saved copy of the page in `tests/fixtures/`. When a page shows a version the
 catalogue does not know, the watcher opens a PR adding it at the top of that
 model's releases, for a person to check against the page, complete
-(`summary`, `safety`) and merge. When a page cannot be fetched or no longer
-parses, it opens or updates an issue instead of guessing, and closes that
-issue after the next clean read. It never commits to main.
+(`summary`, `safety`) and merge. A fetch that times out, loses its
+connection or meets a busy server (HTTP 5xx or 429) is tried three times
+over about 20 seconds before it counts as a failure. When a page cannot be
+fetched or no longer parses, it opens or updates an issue instead of
+guessing, and closes that issue after the next clean read. It never commits
+to main.
 
 Watched today: Shearwater, Heinrichs Weikamp (hwdiving), Suunto, Mares,
 Ratio, Divesoft (Liberty) and Halcyon (Symbios). Garmin is seeded but not

@@ -1,12 +1,26 @@
+import email.message
+import http.client
 import json
+import socket
 import tempfile
 import unittest
+import urllib.error
 from datetime import date
 from pathlib import Path
 
 from fwcat import catalogue
 from fwcat.publish import apply_entry, publish
-from fwcat.watch import Finding, ParseError, Watcher, branch_name, run
+from fwcat.watch import (
+    MAX_BYTES,
+    RETRY_DELAYS_SECONDS,
+    FetchError,
+    Finding,
+    ParseError,
+    Watcher,
+    branch_name,
+    fetch,
+    run,
+)
 
 TODAY = date(2026, 11, 27)
 PAGE = "https://maker.example.org/firmware"
@@ -199,6 +213,111 @@ class PublishTest(unittest.TestCase):
             self.assertEqual(versions, ["V13", "V12", "V11"])
             with self.assertRaises(KeyError):
                 apply_entry(folder / "maker.json", "nope", {"version": "1", "source": PAGE})
+
+
+class FakeResponse:
+    def __init__(self, body: bytes):
+        self.body = body
+        self.headers = email.message.Message()
+        self.headers["Content-Type"] = "text/html; charset=utf-8"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, limit):
+        return self.body[:limit]
+
+
+class FakeOpener:
+    """Answers each call with the next outcome: an exception to raise, or a body."""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = 0
+
+    def __call__(self, request, timeout):
+        self.calls += 1
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return FakeResponse(outcome)
+
+
+def http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(PAGE, code, "status", email.message.Message(), None)
+
+
+class FetchTest(unittest.TestCase):
+    def fetch(self, *outcomes):
+        opener = FakeOpener(*outcomes)
+        waits: list[float] = []
+        try:
+            return fetch(PAGE, opener=opener, sleep=waits.append), opener.calls, waits
+        except Exception as error:  # noqa: BLE001  handed back for the test to inspect
+            return error, opener.calls, waits
+
+    def test_a_clean_read_is_not_retried(self):
+        self.assertEqual(self.fetch(b"<html>ok</html>"), ("<html>ok</html>", 1, []))
+
+    def test_a_timeout_is_retried_after_a_wait(self):
+        timed_out = urllib.error.URLError(TimeoutError("timed out"))
+        self.assertEqual(self.fetch(timed_out, b"page"), ("page", 2, list(RETRY_DELAYS_SECONDS[:1])))
+
+    def test_each_transient_error_is_retried(self):
+        for error in [
+            urllib.error.URLError(TimeoutError("timed out")),
+            urllib.error.URLError(socket.gaierror("name resolution failed")),
+            TimeoutError("read timed out"),
+            ConnectionResetError("reset by peer"),
+            http.client.RemoteDisconnected("closed"),
+            http.client.IncompleteRead(b"half"),
+            http_error(500),
+            http_error(503),
+            http_error(429),
+        ]:
+            with self.subTest(error=repr(error)):
+                self.assertEqual(self.fetch(error, b"page")[:2], ("page", 2))
+
+    def test_a_page_that_keeps_failing_names_the_last_error_and_the_tries(self):
+        timed_out = urllib.error.URLError(TimeoutError("timed out"))
+        tries = len(RETRY_DELAYS_SECONDS) + 1
+        error, calls, waits = self.fetch(*[timed_out] * tries)
+        self.assertIsInstance(error, FetchError)
+        self.assertIn("timed out", str(error))
+        self.assertIn(f"tried {tries} times", str(error))
+        self.assertEqual((calls, waits), (tries, list(RETRY_DELAYS_SECONDS)))
+
+    def test_a_lasting_error_fails_at_once(self):
+        for error in [
+            http_error(404),
+            http_error(403),
+            urllib.error.URLError("unknown url type: hxxp"),
+        ]:
+            with self.subTest(error=repr(error)):
+                raised, calls, waits = self.fetch(error, b"page")
+                self.assertIs(raised, error)
+                self.assertEqual((calls, waits), (1, []))
+
+    def test_an_oversized_page_fails_at_once(self):
+        raised, calls, waits = self.fetch(b"x" * (MAX_BYTES + 1), b"page")
+        self.assertIsInstance(raised, ParseError)
+        self.assertEqual((calls, waits), (1, []))
+
+    def test_the_run_reports_a_page_that_kept_timing_out(self):
+        timed_out = urllib.error.URLError(TimeoutError("timed out"))
+        opener = FakeOpener(*[timed_out] * (len(RETRY_DELAYS_SECONDS) + 1))
+
+        def fetcher(url):
+            return fetch(url, opener=opener, sleep=lambda seconds: None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = run([watcher(finds("V12"))], fetcher, data_dir(tmp), TODAY)
+        [item] = plan.failures
+        self.assertTrue(item["reason"].startswith("fetching failed: "))
+        self.assertIn("tried 3 times", item["reason"])
 
 
 if __name__ == "__main__":
