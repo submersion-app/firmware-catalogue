@@ -1,10 +1,12 @@
 import email.message
+import io
 import http.client
 import json
 import re
 import socket
 import ssl
 import tempfile
+import threading
 import unittest
 import urllib.error
 from datetime import date
@@ -249,6 +251,24 @@ class FakeOpener:
         return FakeResponse(outcome)
 
 
+class FakeSocket:
+    """Enough of a socket for http.client.HTTPResponse to read raw bytes."""
+
+    def __init__(self, raw: bytes):
+        self.raw = raw
+
+    def makefile(self, mode):
+        return io.BytesIO(self.raw)
+
+
+def real_response(body: bytes, declared: int) -> http.client.HTTPResponse:
+    head = (f"HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n\r\n").encode()
+    response = http.client.HTTPResponse(FakeSocket(head + body))
+    response.begin()
+    return response
+
+
 def http_error(code: int) -> urllib.error.HTTPError:
     return urllib.error.HTTPError(PAGE, code, "status", email.message.Message(), None)
 
@@ -332,10 +352,38 @@ class FetchTest(unittest.TestCase):
         workflow = (catalogue.ROOT / ".github" / "workflows" / "watch.yml").read_text()
         [minutes] = re.findall(r"timeout-minutes:\s*(\d+)", workflow)
         tries = len(RETRY_DELAYS_SECONDS) + 1
+        # Each try is abandoned after TIMEOUT_SECONDS in all, so this bounds it.
         per_page = tries * TIMEOUT_SECONDS + sum(RETRY_DELAYS_SECONDS)
         pages = sum(len(w.urls) for w in WATCHERS)
         setup = 5 * 60
         self.assertGreaterEqual(int(minutes) * 60, pages * per_page + setup)
+
+    def test_a_body_shorter_than_its_declared_length_is_retried(self):
+        responses = [real_response(b"half", declared=10), real_response(b"whole page", declared=10)]
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            return responses[len(calls) - 1]
+
+        waits: list[float] = []
+        self.assertEqual(fetch(PAGE, opener=opener, sleep=waits.append), "whole page")
+        self.assertEqual((len(calls), waits), (2, list(RETRY_DELAYS_SECONDS[:1])))
+
+    def test_a_try_that_outlasts_its_deadline_is_abandoned_and_retried(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            if len(calls) == 1:
+                release.wait(10)  # a body trickling in, never done in time
+            return FakeResponse(b"page")
+
+        waits: list[float] = []
+        text = fetch(PAGE, opener=opener, sleep=waits.append, attempt_seconds=0.05)
+        self.assertEqual((text, len(calls), waits), ("page", 2, list(RETRY_DELAYS_SECONDS[:1])))
 
     def test_an_oversized_page_fails_at_once(self):
         raised, calls, waits = self.fetch(b"x" * (MAX_BYTES + 1), b"page")

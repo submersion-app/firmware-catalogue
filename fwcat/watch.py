@@ -22,6 +22,7 @@ import json
 import re
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -38,10 +39,11 @@ MAX_BYTES = 5_000_000
 TIMEOUT_SECONDS = 30
 RETRY_DELAYS_SECONDS = (5, 15)
 """Waits before the second and third tries of a fetch that failed for a
-reason that usually passes. A page that times out twice and then loads
-does not stop its watcher, so in the worst case every page costs 3 tries of
-TIMEOUT_SECONDS plus these waits; the watch job's timeout-minutes covers
-that for every watched page (tests/test_watch.py checks it)."""
+reason that usually passes. Each try is given up after TIMEOUT_SECONDS in
+all, and a page that times out twice and then loads does not stop its
+watcher, so in the worst case every page costs 3 tries of TIMEOUT_SECONDS
+plus these waits; the watch job's timeout-minutes covers that for every
+watched page (tests/test_watch.py checks it)."""
 _VERSION = re.compile(r"^\S(.{0,58}\S)?$")
 
 
@@ -87,17 +89,20 @@ class Plan:
 
 
 def fetch(url: str, opener: Callable = urllib.request.urlopen,
-          sleep: Callable[[float], None] = time.sleep) -> str:
+          sleep: Callable[[float], None] = time.sleep,
+          attempt_seconds: float = TIMEOUT_SECONDS) -> str:
     """The page's text, retrying a failure that usually passes on its own.
 
-    A timeout, a dropped connection or a busy server (HTTP 500, 502, 503,
-    504 or 429) is retried after each wait in RETRY_DELAYS_SECONDS; a
-    lasting error (any other HTTP status, a malformed URL, a certificate
-    that fails verification, an oversized page) is raised at once.
+    A timeout (including a try that runs past attempt_seconds in all), a
+    dropped connection, a body shorter than its declared length or a busy
+    server (HTTP 500, 502, 503, 504 or 429) is retried after each wait in
+    RETRY_DELAYS_SECONDS; a lasting error (any other HTTP status, a
+    malformed URL, a certificate that fails verification, an oversized page)
+    is raised at once.
     """
     for attempt, delay in enumerate((*RETRY_DELAYS_SECONDS, None), start=1):
         try:
-            return _fetch_once(url, opener)
+            return _fetch_within(url, opener, attempt_seconds)
         except Exception as error:  # noqa: BLE001  sorted by _transient below
             if not _transient(error):
                 raise
@@ -127,12 +132,42 @@ def _transient(error: Exception) -> bool:
                               http.client.IncompleteRead, http.client.BadStatusLine))
 
 
+def _fetch_within(url: str, opener: Callable, seconds: float) -> str:
+    """One try, given up as a TimeoutError once it runs `seconds` in all.
+
+    The socket timeout restarts with every packet, so a body that trickles in
+    could hold a try open for hours; the try runs on a daemon thread, which
+    is left behind (and dies with the process) if it overruns.
+    """
+    outcome: dict = {}
+
+    def attempt() -> None:
+        try:
+            outcome["text"] = _fetch_once(url, opener)
+        except BaseException as error:  # noqa: BLE001  re-raised below
+            outcome["error"] = error
+
+    worker = threading.Thread(target=attempt, name=f"fetch {url}", daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise TimeoutError(f"{url} took longer than {seconds:g} seconds")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["text"]
+
+
 def _fetch_once(url: str, opener: Callable) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with opener(request, timeout=TIMEOUT_SECONDS) as response:
         body = response.read(MAX_BYTES + 1)
         if len(body) > MAX_BYTES:
             raise ParseError(f"{url} is larger than {MAX_BYTES} bytes")
+        # read(n) hands back a cut-off body without complaint; the bytes the
+        # response still declares as owed are the tell.
+        owed = getattr(response, "length", None)
+        if owed:
+            raise http.client.IncompleteRead(body, owed)
         charset = response.headers.get_content_charset() or "utf-8"
         return body.decode(charset, errors="replace")
 
