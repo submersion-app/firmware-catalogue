@@ -20,6 +20,7 @@ import argparse
 import http.client
 import json
 import re
+import ssl
 import sys
 import time
 import urllib.error
@@ -88,9 +89,10 @@ def fetch(url: str, opener: Callable = urllib.request.urlopen,
           sleep: Callable[[float], None] = time.sleep) -> str:
     """The page's text, retrying a failure that usually passes on its own.
 
-    A timeout, a dropped connection or a busy server (HTTP 5xx or 429) is
-    retried after each wait in RETRY_DELAYS_SECONDS; a lasting error (any
-    other HTTP status, a malformed URL, an oversized page) is raised at once.
+    A timeout, a dropped connection or a busy server (HTTP 500, 502, 503,
+    504 or 429) is retried after each wait in RETRY_DELAYS_SECONDS; a
+    lasting error (any other HTTP status, a malformed URL, a certificate
+    that fails verification, an oversized page) is raised at once.
     """
     for attempt, delay in enumerate((*RETRY_DELAYS_SECONDS, None), start=1):
         try:
@@ -100,16 +102,25 @@ def fetch(url: str, opener: Callable = urllib.request.urlopen,
                 raise
             if delay is None:
                 raise FetchError(f"{error} (tried {attempt} times)") from error
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()  # it holds the server's open response
             sleep(delay)
     raise AssertionError("unreachable: the last attempt returns or raises")
 
 
+_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
 def _transient(error: Exception) -> bool:
     if isinstance(error, urllib.error.HTTPError):
-        return error.code == 429 or error.code >= 500
+        return error.code in _TRANSIENT_STATUSES
     if isinstance(error, urllib.error.URLError):
-        # A socket problem (timeout, refused, name lookup); not a bad URL.
-        return isinstance(error.reason, OSError)
+        # A socket problem (timeout, refused, name lookup), but not a bad URL
+        # or a certificate that will fail the same way on every try.
+        return (isinstance(error.reason, OSError)
+                and not isinstance(error.reason, ssl.SSLCertVerificationError))
+    if isinstance(error, http.client.InvalidURL):
+        return False
     return isinstance(error, (TimeoutError, ConnectionError, http.client.HTTPException))
 
 

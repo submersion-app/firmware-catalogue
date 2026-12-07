@@ -2,6 +2,7 @@ import email.message
 import http.client
 import json
 import socket
+import ssl
 import tempfile
 import unittest
 import urllib.error
@@ -275,7 +276,9 @@ class FetchTest(unittest.TestCase):
             http.client.RemoteDisconnected("closed"),
             http.client.IncompleteRead(b"half"),
             http_error(500),
+            http_error(502),
             http_error(503),
+            http_error(504),
             http_error(429),
         ]:
             with self.subTest(error=repr(error)):
@@ -294,12 +297,21 @@ class FetchTest(unittest.TestCase):
         for error in [
             http_error(404),
             http_error(403),
+            http_error(501),
+            http_error(505),
             urllib.error.URLError("unknown url type: hxxp"),
+            urllib.error.URLError(ssl.SSLCertVerificationError("certificate has expired")),
+            http.client.InvalidURL("nonnumeric port: 'abc'"),
         ]:
             with self.subTest(error=repr(error)):
                 raised, calls, waits = self.fetch(error, b"page")
                 self.assertIs(raised, error)
                 self.assertEqual((calls, waits), (1, []))
+
+    def test_a_retried_http_error_is_closed(self):
+        busy = http_error(503)
+        self.assertEqual(self.fetch(busy, b"page")[:2], ("page", 2))
+        self.assertTrue(busy.fp.closed)
 
     def test_an_oversized_page_fails_at_once(self):
         raised, calls, waits = self.fetch(b"x" * (MAX_BYTES + 1), b"page")
@@ -317,7 +329,7 @@ class FetchTest(unittest.TestCase):
             plan = run([watcher(finds("V12"))], fetcher, data_dir(tmp), TODAY)
         [item] = plan.failures
         self.assertTrue(item["reason"].startswith("fetching failed: "))
-        self.assertIn("tried 3 times", item["reason"])
+        self.assertIn(f"tried {len(RETRY_DELAYS_SECONDS) + 1} times", item["reason"])
 
 
 if __name__ == "__main__":

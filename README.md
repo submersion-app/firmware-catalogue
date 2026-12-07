@@ -115,11 +115,11 @@ saved copy of the page in `tests/fixtures/`. When a page shows a version the
 catalogue does not know, the watcher opens a PR adding it at the top of that
 model's releases, for a person to check against the page, complete
 (`summary`, `safety`) and merge. A fetch that times out, loses its
-connection or meets a busy server (HTTP 5xx or 429) is tried three times
-over about 20 seconds before it counts as a failure. When a page cannot be
-fetched or no longer parses, it opens or updates an issue instead of
-guessing, and closes that issue after the next clean read. It never commits
-to main.
+connection or meets a busy server (HTTP 500, 502, 503, 504 or 429) is tried
+three times, with waits of 5 and 15 seconds between tries, before it counts
+as a failure. When a page cannot be fetched or no longer parses, it opens
+or updates an issue instead of guessing, and closes that issue after the
+next clean read. It never commits to main.
 
 Watched today: Shearwater, Heinrichs Weikamp (hwdiving), Suunto, Mares,
 Ratio, Divesoft (Liberty) and Halcyon (Symbios). Garmin is seeded but not
