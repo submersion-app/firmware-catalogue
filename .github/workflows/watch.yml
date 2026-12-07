@@ -23,7 +23,9 @@ concurrency:
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Room for every page to need all its fetch retries (fwcat/watch.py);
+    # tests/test_watch.py fails if a new page outgrows it.
+    timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
     steps:

@@ -1,6 +1,7 @@
 import email.message
 import http.client
 import json
+import re
 import socket
 import ssl
 import tempfile
@@ -14,6 +15,7 @@ from fwcat.publish import apply_entry, publish
 from fwcat.watch import (
     MAX_BYTES,
     RETRY_DELAYS_SECONDS,
+    TIMEOUT_SECONDS,
     FetchError,
     Finding,
     ParseError,
@@ -275,6 +277,7 @@ class FetchTest(unittest.TestCase):
             ConnectionResetError("reset by peer"),
             http.client.RemoteDisconnected("closed"),
             http.client.IncompleteRead(b"half"),
+            http.client.BadStatusLine("garbled"),
             http_error(500),
             http_error(502),
             http_error(503),
@@ -302,6 +305,8 @@ class FetchTest(unittest.TestCase):
             urllib.error.URLError("unknown url type: hxxp"),
             urllib.error.URLError(ssl.SSLCertVerificationError("certificate has expired")),
             http.client.InvalidURL("nonnumeric port: 'abc'"),
+            http.client.LineTooLong("header line"),
+            http.client.UnknownProtocol("HTTP/9"),
         ]:
             with self.subTest(error=repr(error)):
                 raised, calls, waits = self.fetch(error, b"page")
@@ -312,6 +317,25 @@ class FetchTest(unittest.TestCase):
         busy = http_error(503)
         self.assertEqual(self.fetch(busy, b"page")[:2], ("page", 2))
         self.assertTrue(busy.fp.closed)
+
+    def test_the_last_retried_http_error_is_closed_too(self):
+        tries = len(RETRY_DELAYS_SECONDS) + 1
+        busy = [http_error(503) for _ in range(tries)]
+        raised, calls, _ = self.fetch(*busy)
+        self.assertIsInstance(raised, FetchError)
+        self.assertIs(raised.__cause__, busy[-1])
+        self.assertTrue(all(error.fp.closed for error in busy))
+
+    def test_the_watch_job_outlasts_every_page_retrying(self):
+        from fwcat.parsers import WATCHERS
+
+        workflow = (catalogue.ROOT / ".github" / "workflows" / "watch.yml").read_text()
+        [minutes] = re.findall(r"timeout-minutes:\s*(\d+)", workflow)
+        tries = len(RETRY_DELAYS_SECONDS) + 1
+        per_page = tries * TIMEOUT_SECONDS + sum(RETRY_DELAYS_SECONDS)
+        pages = sum(len(w.urls) for w in WATCHERS)
+        setup = 5 * 60
+        self.assertGreaterEqual(int(minutes) * 60, pages * per_page + setup)
 
     def test_an_oversized_page_fails_at_once(self):
         raised, calls, waits = self.fetch(b"x" * (MAX_BYTES + 1), b"page")

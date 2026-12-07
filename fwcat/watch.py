@@ -38,9 +38,10 @@ MAX_BYTES = 5_000_000
 TIMEOUT_SECONDS = 30
 RETRY_DELAYS_SECONDS = (5, 15)
 """Waits before the second and third tries of a fetch that failed for a
-reason that usually passes. A watcher stops at its first failed page, so
-even every maker hanging at once (3 tries of TIMEOUT_SECONDS plus these
-waits, per maker) stays well inside the watch job's 20 minutes."""
+reason that usually passes. A page that times out twice and then loads
+does not stop its watcher, so in the worst case every page costs 3 tries of
+TIMEOUT_SECONDS plus these waits; the watch job's timeout-minutes covers
+that for every watched page (tests/test_watch.py checks it)."""
 _VERSION = re.compile(r"^\S(.{0,58}\S)?$")
 
 
@@ -100,10 +101,11 @@ def fetch(url: str, opener: Callable = urllib.request.urlopen,
         except Exception as error:  # noqa: BLE001  sorted by _transient below
             if not _transient(error):
                 raise
-            if delay is None:
-                raise FetchError(f"{error} (tried {attempt} times)") from error
+            message = f"{error} (tried {attempt} times)"
             if isinstance(error, urllib.error.HTTPError):
                 error.close()  # it holds the server's open response
+            if delay is None:
+                raise FetchError(message) from error
             sleep(delay)
     raise AssertionError("unreachable: the last attempt returns or raises")
 
@@ -119,9 +121,10 @@ def _transient(error: Exception) -> bool:
         # or a certificate that will fail the same way on every try.
         return (isinstance(error.reason, OSError)
                 and not isinstance(error.reason, ssl.SSLCertVerificationError))
-    if isinstance(error, http.client.InvalidURL):
-        return False
-    return isinstance(error, (TimeoutError, ConnectionError, http.client.HTTPException))
+    # A response cut off or garbled in transit; other HTTPException kinds
+    # (a bad URL, an oversized header, an unknown protocol) repeat every try.
+    return isinstance(error, (TimeoutError, ConnectionError,
+                              http.client.IncompleteRead, http.client.BadStatusLine))
 
 
 def _fetch_once(url: str, opener: Callable) -> str:
