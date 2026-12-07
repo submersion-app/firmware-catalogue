@@ -1,12 +1,31 @@
+import email.message
+import io
+import http.client
 import json
+import re
+import socket
+import ssl
 import tempfile
+import threading
 import unittest
+import urllib.error
 from datetime import date
 from pathlib import Path
 
 from fwcat import catalogue
 from fwcat.publish import apply_entry, publish
-from fwcat.watch import Finding, ParseError, Watcher, branch_name, run
+from fwcat.watch import (
+    MAX_BYTES,
+    RETRY_DELAYS_SECONDS,
+    TIMEOUT_SECONDS,
+    FetchError,
+    Finding,
+    ParseError,
+    Watcher,
+    branch_name,
+    fetch,
+    run,
+)
 
 TODAY = date(2026, 11, 27)
 PAGE = "https://maker.example.org/firmware"
@@ -199,6 +218,190 @@ class PublishTest(unittest.TestCase):
             self.assertEqual(versions, ["V13", "V12", "V11"])
             with self.assertRaises(KeyError):
                 apply_entry(folder / "maker.json", "nope", {"version": "1", "source": PAGE})
+
+
+class FakeResponse:
+    def __init__(self, body: bytes):
+        self.body = body
+        self.headers = email.message.Message()
+        self.headers["Content-Type"] = "text/html; charset=utf-8"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, limit):
+        return self.body[:limit]
+
+
+class FakeOpener:
+    """Answers each call with the next outcome: an exception to raise, or a body."""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = 0
+
+    def __call__(self, request, timeout):
+        self.calls += 1
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return FakeResponse(outcome)
+
+
+class FakeSocket:
+    """Enough of a socket for http.client.HTTPResponse to read raw bytes."""
+
+    def __init__(self, raw: bytes):
+        self.raw = raw
+
+    def makefile(self, mode):
+        return io.BytesIO(self.raw)
+
+
+def real_response(body: bytes, declared: int) -> http.client.HTTPResponse:
+    head = (f"HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n\r\n").encode()
+    response = http.client.HTTPResponse(FakeSocket(head + body))
+    response.begin()
+    return response
+
+
+def http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(PAGE, code, "status", email.message.Message(), None)
+
+
+class FetchTest(unittest.TestCase):
+    def fetch(self, *outcomes):
+        opener = FakeOpener(*outcomes)
+        waits: list[float] = []
+        try:
+            return fetch(PAGE, opener=opener, sleep=waits.append), opener.calls, waits
+        except Exception as error:  # noqa: BLE001  handed back for the test to inspect
+            return error, opener.calls, waits
+
+    def test_a_clean_read_is_not_retried(self):
+        self.assertEqual(self.fetch(b"<html>ok</html>"), ("<html>ok</html>", 1, []))
+
+    def test_a_timeout_is_retried_after_a_wait(self):
+        timed_out = urllib.error.URLError(TimeoutError("timed out"))
+        self.assertEqual(self.fetch(timed_out, b"page"), ("page", 2, list(RETRY_DELAYS_SECONDS[:1])))
+
+    def test_each_transient_error_is_retried(self):
+        for error in [
+            urllib.error.URLError(TimeoutError("timed out")),
+            urllib.error.URLError(socket.gaierror("name resolution failed")),
+            TimeoutError("read timed out"),
+            ConnectionResetError("reset by peer"),
+            http.client.RemoteDisconnected("closed"),
+            http.client.IncompleteRead(b"half"),
+            http.client.BadStatusLine("garbled"),
+            http_error(500),
+            http_error(502),
+            http_error(503),
+            http_error(504),
+            http_error(429),
+        ]:
+            with self.subTest(error=repr(error)):
+                self.assertEqual(self.fetch(error, b"page")[:2], ("page", 2))
+
+    def test_a_page_that_keeps_failing_names_the_last_error_and_the_tries(self):
+        timed_out = urllib.error.URLError(TimeoutError("timed out"))
+        tries = len(RETRY_DELAYS_SECONDS) + 1
+        error, calls, waits = self.fetch(*[timed_out] * tries)
+        self.assertIsInstance(error, FetchError)
+        self.assertIn("timed out", str(error))
+        self.assertIn(f"tried {tries} times", str(error))
+        self.assertEqual((calls, waits), (tries, list(RETRY_DELAYS_SECONDS)))
+
+    def test_a_lasting_error_fails_at_once(self):
+        for error in [
+            http_error(404),
+            http_error(403),
+            http_error(501),
+            http_error(505),
+            urllib.error.URLError("unknown url type: hxxp"),
+            urllib.error.URLError(ssl.SSLCertVerificationError("certificate has expired")),
+            http.client.InvalidURL("nonnumeric port: 'abc'"),
+            http.client.LineTooLong("header line"),
+            http.client.UnknownProtocol("HTTP/9"),
+        ]:
+            with self.subTest(error=repr(error)):
+                raised, calls, waits = self.fetch(error, b"page")
+                self.assertIs(raised, error)
+                self.assertEqual((calls, waits), (1, []))
+
+    def test_a_retried_http_error_is_closed(self):
+        busy = http_error(503)
+        self.assertEqual(self.fetch(busy, b"page")[:2], ("page", 2))
+        self.assertTrue(busy.fp.closed)
+
+    def test_the_last_retried_http_error_is_closed_too(self):
+        tries = len(RETRY_DELAYS_SECONDS) + 1
+        busy = [http_error(503) for _ in range(tries)]
+        raised, calls, _ = self.fetch(*busy)
+        self.assertIsInstance(raised, FetchError)
+        self.assertIs(raised.__cause__, busy[-1])
+        self.assertTrue(all(error.fp.closed for error in busy))
+
+    def test_the_watch_job_outlasts_every_page_retrying(self):
+        from fwcat.parsers import WATCHERS
+
+        workflow = (catalogue.ROOT / ".github" / "workflows" / "watch.yml").read_text()
+        [minutes] = re.findall(r"timeout-minutes:\s*(\d+)", workflow)
+        tries = len(RETRY_DELAYS_SECONDS) + 1
+        # Each try is abandoned after TIMEOUT_SECONDS in all, so this bounds it.
+        per_page = tries * TIMEOUT_SECONDS + sum(RETRY_DELAYS_SECONDS)
+        pages = sum(len(w.urls) for w in WATCHERS)
+        setup = 5 * 60
+        self.assertGreaterEqual(int(minutes) * 60, pages * per_page + setup)
+
+    def test_a_body_shorter_than_its_declared_length_is_retried(self):
+        responses = [real_response(b"half", declared=10), real_response(b"whole page", declared=10)]
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            return responses[len(calls) - 1]
+
+        waits: list[float] = []
+        self.assertEqual(fetch(PAGE, opener=opener, sleep=waits.append), "whole page")
+        self.assertEqual((len(calls), waits), (2, list(RETRY_DELAYS_SECONDS[:1])))
+
+    def test_a_try_that_outlasts_its_deadline_is_abandoned_and_retried(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            if len(calls) == 1:
+                release.wait(10)  # a body trickling in, never done in time
+            return FakeResponse(b"page")
+
+        waits: list[float] = []
+        text = fetch(PAGE, opener=opener, sleep=waits.append, attempt_seconds=0.05)
+        self.assertEqual((text, len(calls), waits), ("page", 2, list(RETRY_DELAYS_SECONDS[:1])))
+
+    def test_an_oversized_page_fails_at_once(self):
+        raised, calls, waits = self.fetch(b"x" * (MAX_BYTES + 1), b"page")
+        self.assertIsInstance(raised, ParseError)
+        self.assertEqual((calls, waits), (1, []))
+
+    def test_the_run_reports_a_page_that_kept_timing_out(self):
+        timed_out = urllib.error.URLError(TimeoutError("timed out"))
+        opener = FakeOpener(*[timed_out] * (len(RETRY_DELAYS_SECONDS) + 1))
+
+        def fetcher(url):
+            return fetch(url, opener=opener, sleep=lambda seconds: None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = run([watcher(finds("V12"))], fetcher, data_dir(tmp), TODAY)
+        [item] = plan.failures
+        self.assertTrue(item["reason"].startswith("fetching failed: "))
+        self.assertIn(f"tried {len(RETRY_DELAYS_SECONDS) + 1} times", item["reason"])
 
 
 if __name__ == "__main__":
