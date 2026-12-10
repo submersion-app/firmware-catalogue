@@ -129,6 +129,14 @@
       "firmwarePageUrl": "https://hwdiving.com/firmware/?lang=en",
       "releases": [
         {
+          "version": "3.40",
+          "reportedAs": [
+            "808"
+          ],
+          "notesUrl": "https://www.heinrichsweikamp.net/autofirmware/hwos_tech_changelog.txt",
+          "source": "https://hwdiving.com/firmware/?lang=en"
+        },
+        {
           "version": "3.38",
           "reportedAs": [
             "806"
