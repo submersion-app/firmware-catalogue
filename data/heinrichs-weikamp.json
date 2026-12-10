@@ -227,6 +227,14 @@
       "firmwarePageUrl": "https://hwdiving.com/firmware/?lang=en",
       "releases": [
         {
+          "version": "11.01",
+          "reportedAs": [
+            "2817"
+          ],
+          "notesUrl": "https://www.heinrichsweikamp.net/autofirmware/hwos_sport_changelog.txt",
+          "source": "https://hwdiving.com/firmware/?lang=en"
+        },
+        {
           "version": "10.99",
           "reportedAs": [
             "2659"
