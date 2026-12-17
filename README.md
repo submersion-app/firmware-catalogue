@@ -117,9 +117,12 @@ model's releases, for a person to check against the page, complete
 (`summary`, `safety`) and merge. A fetch that times out, loses its
 connection or meets a busy server (HTTP 500, 502, 503, 504 or 429) is tried
 three times, with waits of 5 and 15 seconds between tries, before it counts
-as a failure. When a page cannot be fetched or no longer parses, it opens
-or updates an issue instead of guessing, and closes that issue after the
-next clean read. It never commits to main.
+as a failure. A release dated up to 60 days ahead is one the maker
+announced before its rollout: the watcher lists it as upcoming and opens its
+PR on the first run on or after that date. When a page cannot be fetched,
+no longer parses or shows a date further ahead, it opens or updates an issue
+instead of guessing, and closes that issue after the next clean read. It
+never commits to main.
 
 Watched today: Shearwater, Heinrichs Weikamp (hwdiving), Suunto, Mares,
 Ratio, Divesoft (Liberty) and Halcyon (Symbios). Garmin is seeded but not

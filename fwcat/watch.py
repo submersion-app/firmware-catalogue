@@ -8,10 +8,14 @@ latest version the page shows for each model with the catalogue:
 
 - a version the catalogue does not know becomes a proposal (a new release
   at the top of that model's list, for a PR a person checks and merges);
+- a release dated up to ANNOUNCED_DAYS ahead is one the maker announced
+  before its rollout: it is listed as upcoming and proposed on the first run
+  on or after its date, while the watcher's other models carry on as usual;
 - a page that cannot be fetched (after retrying a timeout, a dropped
-  connection or a busy server), a parser that raises, or a parser that
-  finds no version for a model it covers becomes a failure (an issue). A
-  failure never guesses: nothing is proposed for that watcher.
+  connection or a busy server), a parser that raises, a parser that finds
+  no version for a model it covers, or a date further ahead than that
+  becomes a failure (an issue). A failure never guesses: nothing is proposed
+  for that watcher.
 
 Nothing here writes to the repository; `fwcat.publish` acts on the plan.
 """
@@ -27,7 +31,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Callable
 
@@ -37,6 +41,9 @@ from .validate import normalise_version
 USER_AGENT = "firmware-catalogue-watcher/1.0 (+https://github.com/submersion-app/firmware-catalogue)"
 MAX_BYTES = 5_000_000
 TIMEOUT_SECONDS = 30
+ANNOUNCED_DAYS = 60
+"""How far ahead a release date may lie and still read as an announcement
+(Suunto posts notes days before a rollout) rather than a misread date."""
 RETRY_DELAYS_SECONDS = (5, 15)
 """Waits before the second and third tries of a fetch that failed for a
 reason that usually passes. Each try is given up after TIMEOUT_SECONDS in
@@ -86,6 +93,8 @@ class Plan:
     proposals: list[dict] = field(default_factory=list)
     failures: list[dict] = field(default_factory=list)
     healthy: list[str] = field(default_factory=list)
+    upcoming: list[dict] = field(default_factory=list)
+    """Announced releases whose date has not come yet: proposed from that day on."""
 
 
 def fetch(url: str, opener: Callable = urllib.request.urlopen,
@@ -238,7 +247,9 @@ def proposal_body(model: dict, finding: Finding) -> str:
 def run(watchers: list[Watcher], fetcher: Callable[[str], str] = fetch,
         data_dir: Path = catalogue.DATA_DIR, today: date | None = None) -> Plan:
     models = {m["id"]: (path, m) for path, m in catalogue.load_models(data_dir)}
-    today_text = (today or date.today()).isoformat()
+    today = today or date.today()
+    today_text = today.isoformat()
+    horizon_text = (today + timedelta(days=ANNOUNCED_DAYS)).isoformat()
     plan = Plan()
     for watcher in watchers:
         try:
@@ -254,21 +265,24 @@ def run(watchers: list[Watcher], fetcher: Callable[[str], str] = fetch,
 
         problems = []
         by_model = {}
+        upcoming = {}
         for finding in findings:
             if finding.model_id not in watcher.model_ids:
                 problems.append(f"found {finding.model_id!r}, which this watcher does not cover")
-            elif finding.model_id in by_model:
+            elif finding.model_id in by_model or finding.model_id in upcoming:
                 problems.append(f"found {finding.model_id!r} twice")
             elif not _VERSION.match(finding.version):
                 problems.append(f"{finding.model_id}: {finding.version!r} does not look like a version")
-            elif finding.date and finding.date > today_text:
+            elif finding.date and finding.date > horizon_text:
                 problems.append(f"{finding.model_id}: date {finding.date} is in the future")
+            elif finding.date and finding.date > today_text:
+                upcoming[finding.model_id] = finding
             else:
                 by_model[finding.model_id] = finding
         for model_id in watcher.model_ids:
             if model_id not in models:
                 problems.append(f"{model_id!r} is not in the catalogue")
-            elif model_id not in by_model:
+            elif model_id not in by_model and model_id not in upcoming:
                 problems.append(f"no version found for {model_id!r}")
         if problems:
             plan.failures.append(failure(watcher, "; ".join(problems)))
@@ -300,6 +314,9 @@ def run(watchers: list[Watcher], fetcher: Callable[[str], str] = fetch,
             plan.failures.append(failure(watcher, "; ".join(problems)))
             continue
         plan.proposals.extend(proposals)
+        plan.upcoming.extend(
+            {"maker": watcher.maker, "modelId": f.model_id, "version": f.version, "date": f.date}
+            for f in upcoming.values())
         plan.healthy.append(watcher.maker)
     return plan
 
@@ -317,6 +334,8 @@ def main(argv=None) -> int:
     arguments.plan.write_text(json.dumps(asdict(plan), indent=2) + "\n", encoding="utf-8")
     for item in plan.proposals:
         print(f"new: {item['title']}")
+    for item in plan.upcoming:
+        print(f"upcoming: {item['modelId']} {item['version']} on {item['date']}")
     for item in plan.failures:
         print(f"failed: {item['maker']}: {item['reason']}")
     for maker in plan.healthy:
