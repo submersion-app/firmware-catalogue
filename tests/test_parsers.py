@@ -1,9 +1,13 @@
 """Each parser against its saved maker pages (tests/fixtures/<maker>/)."""
 
 import json
+import shutil
+import tempfile
 import unittest
 from datetime import date
+from pathlib import Path
 
+from fwcat import catalogue
 from fwcat.capture import load_fixture
 from fwcat.parsers import WATCHERS, hwdiving, mares, shearwater, small_makers, suunto
 from fwcat.parsers._text import day_month_name_year, dotted_day_month_year, month_name_day_year
@@ -101,10 +105,19 @@ class SavedPagesTest(unittest.TestCase):
     def test_suunto_proposes_its_announced_release_on_the_day(self):
         # Issue #8: before 2026-12-21 the announcement waits; from then on it
         # is a new release for both watches.
+        # A copy of the catalogue without 2.58.30, so this still holds once
+        # the watcher's own 2.58.30 PR has been merged into data/.
         suunto_pages = pages(suunto.WATCHER)
-        before = run([suunto.WATCHER], suunto_pages.__getitem__, today=date(2026, 12, 17))
+        with tempfile.TemporaryDirectory() as tmp:
+            data = shutil.copytree(catalogue.DATA_DIR, Path(tmp) / "data")
+            path = data / suunto.WATCHER.data_file
+            document = json.loads(path.read_text(encoding="utf-8"))
+            for model in document["models"]:
+                model["releases"] = [r for r in model["releases"] if r["version"] != "2.58.30"]
+            path.write_text(catalogue.dump(document), encoding="utf-8")
+            before = run([suunto.WATCHER], suunto_pages.__getitem__, data, date(2026, 12, 17))
+            on_the_day = run([suunto.WATCHER], suunto_pages.__getitem__, data, date(2026, 12, 21))
         self.assertEqual((before.failures, before.proposals, before.healthy), ([], [], ["suunto"]))
-        on_the_day = run([suunto.WATCHER], suunto_pages.__getitem__, today=date(2026, 12, 21))
         self.assertEqual((on_the_day.failures, on_the_day.upcoming), ([], []))
         self.assertEqual(
             [(p["modelId"], p["entry"]["version"], p["entry"]["date"]) for p in on_the_day.proposals],
