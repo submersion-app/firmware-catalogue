@@ -9,12 +9,13 @@ import tempfile
 import threading
 import unittest
 import urllib.error
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from fwcat import catalogue
 from fwcat.publish import apply_entry, publish
 from fwcat.watch import (
+    ANNOUNCED_DAYS,
     MAX_BYTES,
     RETRY_DELAYS_SECONDS,
     TIMEOUT_SECONDS,
@@ -57,9 +58,9 @@ def finds(version, day=None, model_id="maker-thing"):
 
 
 class RunTest(unittest.TestCase):
-    def plan(self, parse, fetcher=lambda url: "<html></html>"):
+    def plan(self, parse, fetcher=lambda url: "<html></html>", today=TODAY):
         with tempfile.TemporaryDirectory() as tmp:
-            return run([watcher(parse)], fetcher, data_dir(tmp), TODAY)
+            return run([watcher(parse)], fetcher, data_dir(tmp), today)
 
     def test_a_known_version_proposes_nothing(self):
         for spelling in ["V12", "v12", "12"]:
@@ -108,9 +109,33 @@ class RunTest(unittest.TestCase):
         self.assertEqual(plan.proposals, [])
         self.assertIn("older than", plan.failures[0]["reason"])
 
-    def test_a_future_date_is_a_failure(self):
-        plan = self.plan(finds("V13", "2027-01-01"))
-        self.assertIn("future", plan.failures[0]["reason"])
+    def test_an_announced_release_waits_for_its_date(self):
+        # Makers publish notes ahead of a rollout (Suunto 2.58.30, issue #8).
+        plan = self.plan(finds("V13", "2026-12-20"))
+        self.assertEqual((plan.proposals, plan.failures, plan.healthy), ([], [], ["maker"]))
+        self.assertEqual(plan.upcoming, [
+            {"maker": "maker", "modelId": "maker-thing", "version": "V13", "date": "2026-12-20"}])
+
+    def test_an_announced_release_is_proposed_on_its_date(self):
+        plan = self.plan(finds("V13", "2026-12-20"), today=date(2026, 12, 20))
+        self.assertEqual((plan.failures, plan.upcoming), ([], []))
+        [proposal] = plan.proposals
+        self.assertEqual(proposal["entry"], {"version": "V13", "date": "2026-12-20", "source": PAGE})
+
+    def test_the_announcement_window_ends_after_its_last_day(self):
+        last_day = (TODAY + timedelta(days=ANNOUNCED_DAYS)).isoformat()
+        self.assertEqual(self.plan(finds("V13", last_day)).failures, [])
+        too_far = (TODAY + timedelta(days=ANNOUNCED_DAYS + 1)).isoformat()
+        plan = self.plan(finds("V13", too_far))
+        self.assertEqual((plan.proposals, plan.upcoming, plan.healthy), ([], [], []))
+        self.assertIn(f"date {too_far} is in the future", plan.failures[0]["reason"])
+
+    def test_an_announced_release_still_counts_as_the_models_finding(self):
+        both = lambda pages: [Finding("maker-thing", "V13", PAGE, date="2026-12-20"),
+                              Finding("maker-thing", "V12", PAGE)]
+        plan = self.plan(both)
+        self.assertIn("found 'maker-thing' twice", plan.failures[0]["reason"])
+        self.assertEqual(plan.upcoming, [])
 
     def test_branch_names_are_safe(self):
         self.assertEqual(branch_name("a-b", "Build 4567 (beta)"), "watcher/a-b-build-4567-beta")
