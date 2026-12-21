@@ -141,6 +141,12 @@
       "firmwarePageUrl": "https://www.suunto.com/Support/Software-updates/Release-notes/suunto-nautic-s-software-updates/",
       "releases": [
         {
+          "version": "2.58.30",
+          "date": "2026-12-21",
+          "notesUrl": "https://www.suunto.com/Support/Software-updates/Release-notes/suunto-nautic-s-software-updates/",
+          "source": "https://www.suunto.com/Support/Software-updates/Release-notes/suunto-nautic-s-software-updates/"
+        },
+        {
           "version": "2.54.12",
           "date": "2026-06-16",
           "notesUrl": "https://www.suunto.com/Support/Software-updates/Release-notes/suunto-nautic-s-software-updates/",
