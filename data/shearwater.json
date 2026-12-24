@@ -581,6 +581,14 @@
       "firmwarePageUrl": "https://shearwater.com/pages/peregrine-tx-support",
       "releases": [
         {
+          "version": "V105",
+          "reportedAs": [
+            "105"
+          ],
+          "notesUrl": "https://cdn.shopify.com/s/files/1/0711/0538/0397/files/PeregrineTX-Release-Notes-v105-English.pdf?v=1797621546",
+          "source": "https://shearwater.com/pages/peregrine-tx-support"
+        },
+        {
           "version": "V104",
           "reportedAs": [
             "104"
