@@ -169,6 +169,12 @@
       "firmwarePageUrl": "https://www.suunto.com/Support/Software-updates/Release-notes/suunto-ocean-software-updates/",
       "releases": [
         {
+          "version": "2.58.30",
+          "date": "2026-12-21",
+          "notesUrl": "https://www.suunto.com/Support/Software-updates/Release-notes/suunto-ocean-software-updates/",
+          "source": "https://www.suunto.com/Support/Software-updates/Release-notes/suunto-ocean-software-updates/"
+        },
+        {
           "version": "2.51.28",
           "date": "2026-05-12",
           "notesUrl": "https://www.suunto.com/Support/Software-updates/Release-notes/suunto-ocean-software-updates/",
