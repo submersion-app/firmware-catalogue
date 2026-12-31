@@ -148,6 +148,7 @@
         "baselayer",
         "rashGuard",
         "vest",
+        "shorts",
         "fins",
         "mask",
         "snorkel",
@@ -180,6 +181,7 @@
         "bag",
         "o2Cell",
         "battery",
+        "fillCard",
         "other"
       ]
     }
