@@ -98,7 +98,10 @@ the **top** of the model's `releases`:
 python3.14 -m fwcat.format      # rewrite data/ in the house JSON spelling
 python3.14 -m fwcat.validate    # schema and rules, data and sample
 python3.14 tests/run_tests.py   # every test
+python3.14 -m fwcat.no_dashes   # no em-dash or en-dash in a tracked file
 ```
+
+CI runs the last three on every PR, and builds the catalogue as well.
 
 A new model needs an `id` that will never change, the maker's spelling of
 the maker and model, and the `equipmentTypes` it can be filed under. The
@@ -123,6 +126,13 @@ PR on the first run on or after that date. When a page cannot be fetched,
 no longer parses or shows a date further ahead, it opens or updates an issue
 instead of guessing, and closes that issue after the next clean read. It
 never commits to main.
+
+The watcher proposes each version of a model once. Its branch is named after
+the model and the version (`watcher/<model id>-<version>`), and a version
+whose branch already has a PR, whether open, merged or closed, is skipped.
+Closing a watcher PR without merging it therefore tells the watcher not to
+propose that version again. To take the release after all, reopen that PR or
+add the entry by hand.
 
 Watched today: Shearwater, Heinrichs Weikamp (hwdiving), Suunto, Mares,
 Ratio, Divesoft (Liberty) and Halcyon (Symbios). Garmin is seeded but not
